@@ -1,0 +1,14 @@
+[Unit]
+Description=netsplit: telefon domyślnie, router dla wybranych aplikacji
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/netsplit run
+ExecStop=/usr/local/sbin/netsplit stop
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

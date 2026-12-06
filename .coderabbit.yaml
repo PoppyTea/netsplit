@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "pl-PL"
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  auto_review:
+    enabled: true
+    drafts: false
+  tools:
+    shellcheck:
+      enabled: true
+  path_instructions:
+    - path: "**/*.sh"
+      instructions: "Skrypty bash dla Debiana 13 uruchamiane przez root (install.sh, uninstall.sh) lub użytkownika. Zwracaj uwagę na idempotentność, bezpieczne cytowanie zmiennych i to, czy uninstall.sh cofa wszystko, co robi install.sh."
+    - path: "netsplit"
+      instructions: "Główny demon (nftables, ip rule, tc HTB/IFB). Sprawdzaj, czy reguły są nakładane idempotentnie i czy stop usuwa wszystko."
+chat:
+  auto_reply: true

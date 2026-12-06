@@ -1,0 +1,190 @@
+#!/bin/bash
+# netsplit: domyślnie cały ruch przez telefon (tethering USB),
+# wybrane aplikacje (router.slice) przez router SIM, reszta na routerze z limitem.
+#
+# Użycie: netsplit run | apply | stop | status
+#   run    - pętla dla usługi systemd (co 5 s pilnuje reguł i trasy)
+#   apply  - jednorazowo nałóż wszystko
+#   stop   - usuń wszystkie reguły (stan jak przed instalacją)
+#   status - pokaż, co się dzieje
+set -u
+
+CONF=/etc/netsplit.conf
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+: "${ROUTER_IF:?brak ROUTER_IF w $CONF}"
+: "${PRIO_USER:=lis}"
+: "${MARK:=0x100}"
+: "${TABLE:=100}"
+: "${DOWN_LIMIT:=512kbit}"
+: "${UP_LIMIT:=256kbit}"
+: "${PRIO_RATE:=20mbit}"
+
+IFB=ifb-netsplit
+PRIO_UID=$(id -u "$PRIO_USER")
+CG_REL="user.slice/user-${PRIO_UID}.slice/user@${PRIO_UID}.service/router.slice"
+CG_ABS="/sys/fs/cgroup/${CG_REL}"
+
+log() { echo "netsplit: $*"; }
+
+# --- nftables: znakowanie ruchu z router.slice, NAT na routerze ---------------
+nft_apply() {
+    local route_rule="" v6_rule=""
+    if [ -d "$CG_ABS" ]; then
+        route_rule="meta nfproto ipv4 socket cgroupv2 level 4 \"$CG_REL\" meta mark set $MARK ct mark set $MARK"
+        # Router zwykle nie ma IPv6: odrzucamy IPv6 tych aplikacji, żeby od razu użyły IPv4
+        v6_rule="meta nfproto ipv6 socket cgroupv2 level 4 \"$CG_REL\" ip6 daddr != { ::1, fe80::/10 } reject"
+    fi
+    nft -f - <<EOF
+table inet netsplit
+delete table inet netsplit
+table inet netsplit {
+    chain route_out {
+        type route hook output priority mangle; policy accept;
+        $route_rule
+    }
+    chain filter_out {
+        type filter hook output priority filter; policy accept;
+        $v6_rule
+    }
+    chain post {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta mark $MARK oifname "$ROUTER_IF" masquerade
+    }
+}
+EOF
+}
+
+# --- ip rule: oznaczony ruch -> tablica $TABLE --------------------------------
+rules_apply() {
+    # najpierw zwykłe trasy lokalne (LAN, podsieć telefonu), bez tras domyślnych
+    ip -4 rule del priority 1000 2>/dev/null
+    ip -4 rule add priority 1000 lookup main suppress_prefixlength 0
+    ip -4 rule del priority 1001 2>/dev/null
+    ip -4 rule add priority 1001 fwmark "$MARK" lookup "$TABLE"
+    # luźny reverse-path filter, inaczej odpowiedzi z routera mogą być odrzucane
+    sysctl -qw net.ipv4.conf.all.rp_filter=2
+    [ -d "/proc/sys/net/ipv4/conf/$ROUTER_IF" ] && sysctl -qw "net.ipv4.conf.$ROUTER_IF.rp_filter=2"
+}
+
+# --- tablica $TABLE: trasa przez router tylko gdy router ma internet ----------
+# NetworkManager dodaje +20000 do metryki, gdy connectivity check na danym
+# interfejsie nie przechodzi. To jest nasz sygnał "router nie ma internetu".
+sync_table() {
+    local line gw metric want have
+    line=$(ip -4 route show default dev "$ROUTER_IF" 2>/dev/null | head -n1)
+    gw=$(awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' <<<"$line")
+    metric=$(awk '{for(i=1;i<=NF;i++) if($i=="metric") print $(i+1)}' <<<"$line")
+    want=""
+    if [ -n "$gw" ] && [ "${metric:-0}" -lt 20000 ]; then
+        want="default via $gw dev $ROUTER_IF"
+    fi
+    have=$(ip -4 route show table "$TABLE" default 2>/dev/null | head -n1 | awk '{print $1,$2,$3,$4,$5}')
+    if [ "$want" != "$have" ]; then
+        ip -4 route flush table "$TABLE" 2>/dev/null
+        if [ -n "$want" ]; then
+            # shellcheck disable=SC2086
+            ip -4 route add $want table "$TABLE"
+            log "aplikacje priorytetowe -> router ($gw)"
+        else
+            log "router bez internetu -> aplikacje priorytetowe idą przez telefon"
+        fi
+    fi
+}
+
+# --- tc: limit prędkości na routerze dla wszystkiego poza aplikacjami priorytetowymi
+tc_apply() {
+    ip link show "$ROUTER_IF" >/dev/null 2>&1 || return 0
+    # wysyłanie (egress)
+    if ! tc qdisc show dev "$ROUTER_IF" | grep -q 'htb 1: root'; then
+        tc qdisc replace dev "$ROUTER_IF" root handle 1: htb default 20
+        tc class add dev "$ROUTER_IF" parent 1: classid 1:10 htb rate "$PRIO_RATE" ceil "$PRIO_RATE"
+        tc class add dev "$ROUTER_IF" parent 1: classid 1:20 htb rate "$UP_LIMIT" ceil "$UP_LIMIT"
+        tc filter add dev "$ROUTER_IF" parent 1: protocol all handle "$MARK" fw classid 1:10
+        log "limit wysyłania: reszta $UP_LIMIT, priorytet $PRIO_RATE"
+    fi
+    # pobieranie (ingress): przekierowanie do IFB, znak odtwarzany z conntrack
+    ip link show "$IFB" >/dev/null 2>&1 || ip link add "$IFB" type ifb
+    ip link set "$IFB" up
+    if ! tc qdisc show dev "$IFB" | grep -q 'htb 1: root'; then
+        tc qdisc replace dev "$IFB" root handle 1: htb default 20
+        tc class add dev "$IFB" parent 1: classid 1:10 htb rate "$PRIO_RATE" ceil "$PRIO_RATE"
+        tc class add dev "$IFB" parent 1: classid 1:20 htb rate "$DOWN_LIMIT" ceil "$DOWN_LIMIT"
+        tc filter add dev "$IFB" parent 1: protocol all handle "$MARK" fw classid 1:10
+    fi
+    if ! tc qdisc show dev "$ROUTER_IF" | grep -q 'ingress ffff:'; then
+        tc qdisc replace dev "$ROUTER_IF" handle ffff: ingress
+        tc filter add dev "$ROUTER_IF" parent ffff: protocol all matchall \
+            action connmark action mirred egress redirect dev "$IFB"
+        log "limit pobierania: reszta $DOWN_LIMIT, priorytet $PRIO_RATE"
+    fi
+}
+
+stop_all() {
+    nft delete table inet netsplit 2>/dev/null
+    ip -4 rule del priority 1000 2>/dev/null
+    ip -4 rule del priority 1001 2>/dev/null
+    ip -4 route flush table "$TABLE" 2>/dev/null
+    tc qdisc del dev "$ROUTER_IF" root 2>/dev/null
+    tc qdisc del dev "$ROUTER_IF" ingress 2>/dev/null
+    ip link del "$IFB" 2>/dev/null
+    log "zatrzymano, reguły usunięte"
+}
+
+apply_all() {
+    nft_apply
+    rules_apply
+    sync_table
+    tc_apply
+}
+
+run_loop() {
+    trap 'stop_all; exit 0' TERM INT
+    local ino last_ino="start"
+    rules_apply
+    while :; do
+        ino=$(stat -c %i "$CG_ABS" 2>/dev/null || echo brak)
+        if [ "$ino" != "$last_ino" ]; then
+            # nft zapamiętuje cgroup po identyfikatorze, więc po ponownym
+            # zalogowaniu (nowy router.slice) trzeba przeładować reguły
+            if nft_apply; then
+                last_ino=$ino
+                [ "$ino" = brak ] && log "router.slice nie istnieje (użytkownik niezalogowany?)" \
+                                 || log "reguły nft załadowane dla router.slice"
+            fi
+        fi
+        ip -4 rule show priority 1001 | grep -q fwmark || rules_apply
+        sync_table
+        tc_apply
+        sleep 5 & wait $!
+    done
+}
+
+status() {
+    echo "== Trasy domyślne (main) =="
+    ip -4 route show default
+    echo; echo "== Tablica $TABLE (aplikacje priorytetowe) =="
+    ip -4 route show table "$TABLE" || true
+    echo "(pusta = router bez internetu, priorytetowe idą przez telefon)"
+    echo; echo "== router.slice =="
+    if [ -d "$CG_ABS" ]; then
+        echo "istnieje; procesy w środku: $(find "$CG_ABS" -name cgroup.procs -exec cat {} + 2>/dev/null | wc -l)"
+        find "$CG_ABS" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n'
+    else
+        echo "BRAK (uruchom: systemctl --user start router-keepalive.service)"
+    fi
+    echo; echo "== Connectivity (NetworkManager) =="
+    nmcli -f GENERAL.DEVICE,GENERAL.IP4-CONNECTIVITY device show 2>/dev/null | grep -v '^$' || nmcli networking connectivity
+    echo; echo "== Limit na $ROUTER_IF (wysyłanie / pobieranie) =="
+    tc -s class show dev "$ROUTER_IF" 2>/dev/null | grep -E '^class|Sent'
+    tc -s class show dev "$IFB" 2>/dev/null | grep -E '^class|Sent'
+}
+
+case "${1:-}" in
+    run) run_loop ;;
+    apply) apply_all ;;
+    stop) stop_all ;;
+    status) status ;;
+    *) echo "użycie: $0 run|apply|stop|status"; exit 2 ;;
+esac

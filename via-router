@@ -1,0 +1,4 @@
+#!/bin/sh
+# Uruchamia program w router.slice: jego ruch idzie przez router SIM.
+# Przykład: via-router claude
+exec systemd-run --user --scope --slice=router.slice --quiet --collect -- "$@"

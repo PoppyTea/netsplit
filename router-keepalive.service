@@ -1,0 +1,9 @@
+[Unit]
+Description=Trzyma router.slice przy życiu (stabilne reguły nft)
+
+[Service]
+Slice=router.slice
+ExecStart=/usr/bin/sleep infinity
+
+[Install]
+WantedBy=default.target

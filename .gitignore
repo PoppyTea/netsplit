@@ -1,0 +1,25 @@
+# Edytory i system
+*~
+*.swp
+.*.swp
+.vscode/
+.idea/
+.DS_Store
+
+# Pliki robocze i kopie
+*.bak
+*.orig
+*.log
+*.tmp
+
+# Narzędzia pobrane lokalnie (np. shellcheck z pip)
+*.whl
+.venv/
+__pycache__/
+
+# Sekrety (nie trzymamy ich w repo)
+.env
+.env.*
+
+# Ustawienia lokalne Claude Code
+.claude/settings.local.json
