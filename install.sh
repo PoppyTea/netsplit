@@ -23,7 +23,8 @@ if [ -z "$ROUTER_IF" ]; then
     fi
     ROUTER_IF=${cands[0]}
 fi
-PRIO_USER="${SUDO_USER:-lis}"
+PRIO_USER="${SUDO_USER:-$(logname 2>/dev/null || true)}"
+[ -n "$PRIO_USER" ] || { echo "Nie wiem, dla którego użytkownika instalować. Uruchom przez sudo z konta użytkownika."; exit 1; }
 echo "Router: $ROUTER_IF   użytkownik: $PRIO_USER"
 
 if [ ! -f /etc/netsplit.conf ]; then

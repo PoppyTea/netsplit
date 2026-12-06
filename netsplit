@@ -14,7 +14,7 @@ CONF=/etc/netsplit.conf
 [ -r "$CONF" ] && . "$CONF"
 
 : "${ROUTER_IF:?brak ROUTER_IF w $CONF}"
-: "${PRIO_USER:=lis}"
+: "${PRIO_USER:?brak PRIO_USER w $CONF}"
 : "${MARK:=0x100}"
 : "${TABLE:=100}"
 : "${DOWN_LIMIT:=512kbit}"

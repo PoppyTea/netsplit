@@ -13,7 +13,7 @@ if [ -n "${ROUTER_IF:-}" ]; then
     nmcli connection up "$CON" >/dev/null
 fi
 systemctl reload NetworkManager
-U=${SUDO_USER:-lis}; H=$(getent passwd "$U" | cut -d: -f6)
+U=${SUDO_USER:-${PRIO_USER:-}}; [ -n "$U" ] || { echo "Nie znam użytkownika: uruchom przez sudo."; exit 1; }; H=$(getent passwd "$U" | cut -d: -f6)
 sudo -u "$U" XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" systemctl --user disable --now router-keepalive.service
 rm -f "$H/.config/systemd/user/router.slice" "$H/.config/systemd/user/router-keepalive.service" "$H/.local/bin/via-router"
 grep -l 'via-router' "$H"/.local/share/applications/*.desktop 2>/dev/null | xargs -r sed -i -E "s|^Exec=$H/.local/bin/via-router |Exec=|"
